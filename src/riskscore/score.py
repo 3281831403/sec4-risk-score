@@ -59,6 +59,25 @@ def _policy_weight(policy: Any, signal_type: str) -> float | None:
     return None
 
 
+def _total_cap(policy: Any) -> float | None:
+    """Return the configured total cap, or None when the policy omits it."""
+    if not isinstance(policy, Mapping):
+        return None
+    cap = _optional_float(policy.get("total_cap"))
+    if cap is None:
+        return None
+    return max(0.0, cap)
+
+
+def _half_life(policy: Any) -> float | None:
+    if not isinstance(policy, Mapping):
+        return None
+    half_life = _optional_float(policy.get("half_life"))
+    if half_life is None or half_life <= 0:
+        return None
+    return half_life
+
+
 def _score_value(item: Any) -> float | None:
     if isinstance(item, Mapping):
         for key in ("score", "value", "contribution"):
@@ -68,17 +87,22 @@ def _score_value(item: Any) -> float | None:
     return _optional_float(item)
 
 
-def _dedup_key(item: Any) -> tuple[str, float | None] | None:
+def _dedup_key(item: Any) -> tuple[str, float] | None:
     if not isinstance(item, Mapping):
         return None
     signal_type = _signal_type(item)
-    if not signal_type:
+    ts = _signal_ts(item)
+    if not signal_type or ts is None:
         return None
-    return (signal_type, _signal_ts(item))
+    return (signal_type, ts)
 
 
 def parse_signals(signals: Any) -> list[dict[str, Any]]:
-    """Normalize raw signals into type, value, timestamp and weight records."""
+    """Normalize raw signals into type, value, timestamp and weight records.
+
+    A signal without a usable value keeps ``value`` as ``None``.  Missing data
+    must stay missing instead of silently turning into a full strength signal.
+    """
     if signals is None:
         return []
     if isinstance(signals, Mapping):
@@ -104,8 +128,6 @@ def parse_signals(signals: Any) -> list[dict[str, Any]]:
         if not signal_type:
             continue
         value = _optional_float(raw_value)
-        if value is None:
-            value = 1.0
         ts = _optional_float(raw_ts)
         if ts is None:
             ts = 0.0
@@ -117,7 +139,12 @@ def parse_signals(signals: Any) -> list[dict[str, Any]]:
 
 
 def weight_of(signal: Any, policy: Any) -> float:
-    """Return the weight applied to one signal under the policy."""
+    """Return the weight applied to one signal under the policy.
+
+    The signal's own weight wins over the policy weight, but the result is
+    always bounded by the policy cap for that signal type.  A missing weight
+    falls back to the policy weight and finally to the cap.
+    """
     signal_type = _signal_type(signal)
     cap = _cap_for(policy, signal_type)
     raw = None
@@ -127,39 +154,63 @@ def weight_of(signal: Any, policy: Any) -> float:
         raw = _policy_weight(policy, signal_type)
     if raw is None:
         raw = cap
-    return max(0.0, raw)
+    return min(max(0.0, raw), cap)
 
 
 def decay(signal: Any, now: Any, policy: Any) -> float:
-    """Return the decay factor for one signal at a given moment."""
-    half_life = (
-        _optional_float(policy.get("half_life"))
-        if isinstance(policy, Mapping)
-        else None
-    )
-    if half_life is None or half_life <= 0:
+    """Return the decay factor for one signal at a given moment.
+
+    The factor halves for every half life elapsed between the signal timestamp
+    and ``now``.  It is never amplified above 1.0, so signals dated in the
+    future cannot inflate the score.
+    """
+    half_life = _half_life(policy)
+    if half_life is None:
         return 1.0
-    count = 1
-    if isinstance(signal, Mapping):
-        count = signal.get("seen", signal.get("count", 1))
-    try:
-        count = int(count)
-    except (TypeError, ValueError):
-        count = 1
-    count = max(1, count)
-    return 0.5 ** (count - 1)
+    ts = _signal_ts(signal)
+    now_value = _optional_float(now)
+    if ts is None or now_value is None:
+        return 1.0
+    elapsed = now_value - ts
+    if elapsed <= 0:
+        return 1.0
+    return 0.5 ** (elapsed / half_life)
 
 
 def aggregate(scores: Any, policy: Any) -> float:
-    """Combine signal contributions into one score."""
+    """Combine signal contributions into one bounded score.
+
+    Each typed contribution is limited by its policy cap, the same signal at
+    the same moment is counted once, and the total never exceeds the policy's
+    total cap.
+    """
     if scores is None:
         return 0.0
+    if isinstance(scores, Mapping):
+        scores = [scores]
     total = 0.0
+    counted: dict[tuple[str, float], float] = {}
     for item in scores:
         value = _score_value(item)
         if value is None:
             continue
-        total += max(0.0, value)
+        contribution = max(0.0, value)
+        key = _dedup_key(item)
+        if key is not None:
+            contribution = min(contribution, _cap_for(policy, key[0]))
+            previous = counted.get(key)
+            if previous is not None:
+                # The signal counts once; keep the strongest observation so
+                # the result does not depend on input ordering.
+                if contribution > previous:
+                    total += contribution - previous
+                    counted[key] = contribution
+                continue
+            counted[key] = contribution
+        total += contribution
+    cap = _total_cap(policy)
+    if cap is not None:
+        total = min(total, cap)
     return total
 
 
@@ -175,7 +226,7 @@ def check_missing(signals: Any, policy: Any) -> bool:
     parsed = parse_signals(signals)
     present = set()
     for signal in parsed:
-        value = _optional_float(signal.get("value"))
+        value = signal.get("value")
         if value is not None and value > 0:
             present.add(signal["type"])
     for name in required:
@@ -185,15 +236,33 @@ def check_missing(signals: Any, policy: Any) -> bool:
 
 
 def decide(score: Any, policy: Any) -> str:
-    """Return the action label for a score."""
+    """Return the action label for a score using the policy thresholds."""
     value = _optional_float(score)
     if value is None:
         value = 0.0
-    if value >= 80.0:
-        return "block"
-    if value >= 40.0:
-        return "review"
-    return "allow"
+    thresholds = policy.get("thresholds") if isinstance(policy, Mapping) else None
+    if not isinstance(thresholds, (list, tuple)):
+        return ""
+    entries: list[tuple[float, str]] = []
+    if isinstance(thresholds, (list, tuple)):
+        for entry in thresholds:
+            if not isinstance(entry, Mapping):
+                continue
+            minimum = _optional_float(entry.get("min"))
+            label = entry.get("label")
+            if minimum is None or not label:
+                continue
+            entries.append((minimum, str(label)))
+    if not entries:
+        return ""
+    entries.sort(key=lambda item: item[0])
+    label = entries[0][1]
+    for minimum, candidate in entries:
+        if minimum <= value:
+            label = candidate
+        else:
+            break
+    return label
 
 
 def validate_policy(policy: Any) -> list[str]:
@@ -205,8 +274,34 @@ def validate_policy(policy: Any) -> list[str]:
     if half_life is None or half_life <= 0:
         issues.append("half life missing or non-positive")
     total_cap = _optional_float(policy.get("total_cap"))
+    if total_cap is None or total_cap <= 0:
+        issues.append("total cap missing or non-positive")
+    default_cap = policy.get("default_cap")
+    if default_cap is not None:
+        parsed_default = _optional_float(default_cap)
+        if parsed_default is None or parsed_default < 0:
+            issues.append("default cap must be a non-negative number")
+    for field in ("caps", "weights"):
+        table = policy.get(field)
+        if table is None:
+            continue
+        if not isinstance(table, Mapping):
+            issues.append(f"{field} must be a mapping")
+            continue
+        for signal_type, amount in table.items():
+            parsed = _optional_float(amount)
+            if parsed is None or parsed < 0:
+                issues.append(f"{field} entry for {signal_type} is invalid")
+    required = policy.get("required")
+    if required is not None:
+        if isinstance(required, str):
+            required = [required]
+        if not isinstance(required, (list, tuple)) or any(
+            not str(name).strip() for name in required
+        ):
+            issues.append("required must list signal types")
     thresholds = policy.get("thresholds")
-    if not isinstance(thresholds, list) or not thresholds:
+    if not isinstance(thresholds, (list, tuple)) or not thresholds:
         issues.append("thresholds missing or empty")
     else:
         for entry in thresholds:
@@ -234,8 +329,9 @@ def _score_request(request: Any, policy: Any) -> float:
         now = time.time()
     contributions = []
     for signal in parse_signals(signals):
-        value = _optional_float(signal.get("value"))
+        value = signal.get("value")
         if value is None:
+            # Missing data contributes nothing rather than a full score.
             continue
         severity = max(0.0, min(1.0, value))
         contribution = (
@@ -252,16 +348,22 @@ def score_batch(requests: Any, policy: Any) -> dict[Any, float]:
     results: dict[Any, float] = {}
     if requests is None:
         return results
-    previous = None
+    if isinstance(requests, Mapping):
+        for key, request in requests.items():
+            if isinstance(request, Mapping):
+                request_id = request.get(
+                    "id", request.get("request_id", key)
+                )
+            else:
+                request_id = key
+            results[request_id] = _score_request(request, policy)
+        return results
     for index, request in enumerate(requests):
         if isinstance(request, Mapping):
             request_id = request.get("id", request.get("request_id", index))
         else:
             request_id = index
-        if previous is not None:
-            results[request_id] = previous
-            continue
-        score = _score_request(request, policy)
-        results[request_id] = score
-        previous = score
+        # Each request is scored from its own signals and clock; earlier
+        # results never leak into later ones.
+        results[request_id] = _score_request(request, policy)
     return results
